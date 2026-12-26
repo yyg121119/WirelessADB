@@ -1,4 +1,3 @@
-
 name: Build WirelessADB APK
 
 on:
@@ -20,14 +19,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      
-      - name: Install Android SDK packages
-        run: |
-          set -e
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
-          yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Generate project
         run: |
@@ -42,6 +35,7 @@ jobs:
               }
           }
           dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
                   google()
                   mavenCentral()
@@ -68,13 +62,13 @@ jobs:
           }
           android {
               namespace = "com.example.wirelessdebug"
-              compileSdk = 35
+              compileSdk = 34
               defaultConfig {
                   applicationId = "com.example.wirelessdebug"
                   minSdk = 23
-                  targetSdk = 28
-                  versionCode = 1
-                  versionName = "1.4.0"
+                  targetSdk = 34
+                  versionCode = 3
+                  versionName = "3.0.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -84,12 +78,17 @@ jobs:
                   jvmTarget = "17"
               }
           }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+              implementation("com.tananaev:adblib:1.3")
+          }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <application
                   android:label="无线调试助手"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -99,163 +98,172 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:multiprocess="false"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
               </application>
           </manifest>
           EOF
 
-          cat > app/src/main/java/com/example/wirelessdebug/MainActivity.kt <<'EOF'
+          cat > app/src/main/java/com/example/wirelessdebug/AdbHelper.kt <<'EOF'
           package com.example.wirelessdebug
 
-          import android.app.Activity
-          import android.os.Bundle
-          import android.os.Build
-          import android.os.Handler
-          import android.os.Looper
-          import android.content.Intent
-          import android.provider.Settings
-          import android.graphics.Color
-          import android.view.Gravity
-          import android.widget.*
-          import java.net.Inet4Address
-          import java.net.NetworkInterface
+          import android.content.Context
+          import android.util.Base64
+          import com.tananaev.adblib.AdbBase64
+          import com.tananaev.adblib.AdbConnection
+          import com.tananaev.adblib.AdbCrypto
+          import java.io.File
           import java.net.InetSocketAddress
           import java.net.Socket
-          import java.util.concurrent.Executors
 
-          class MainActivity : Activity() {
-              private val executor = Executors.newSingleThreadExecutor()
-              private val handler = Handler(Looper.getMainLooper())
-              private lateinit var status: TextView
-              private lateinit var details: TextView
-              private var running = false
-              private var checking = false
+          object AdbHelper {
+              private const val START_SH = "/storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh"
 
-              private val task = object : Runnable {
-                  override fun run() {
-                      if (running) {
-                          checkDevice()
-                          handler.postDelayed(this, 5000)
-                      }
+              private fun base64(): AdbBase64 =
+                  AdbBase64 { data -> Base64.encodeToString(data, Base64.NO_WRAP) }
+
+              private fun getCrypto(context: Context): AdbCrypto {
+                  val b = base64()
+                  val priv = File(context.filesDir, "adbkey")
+                  val pub = File(context.filesDir, "adbkey.pub")
+                  if (priv.exists() && pub.exists()) {
+                      val loaded = AdbCrypto.loadAdbKeyPair(b, priv, pub)
+                      if (loaded != null) return loaded
                   }
+                  val c = AdbCrypto.generateAdbKeyPair(b)
+                  c.saveAdbKeyPair(priv, pub)
+                  return c
               }
 
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  val layout = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(32, 35, 32, 25)
-                  }
-                  fun addText(value: String, size: Float): TextView {
-                      return TextView(this).apply {
-                          text = value
-                          textSize = size
-                          setPadding(0, 12, 0, 12)
-                          layout.addView(this)
-                      }
-                  }
-                  addText("Wireless ADB", 28f)
-                  addText("华为麦芒30无线调试助手", 16f)
-                  status = addText("等待检测", 21f)
-                  details = addText("", 15f)
-                  layout.addView(Button(this).apply {
-                      text = "立即检测"
-                      setOnClickListener { checkDevice() }
-                  })
-                  layout.addView(Button(this).apply {
-                      text = "打开开发者选项"
-                      setOnClickListener {
-                          startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-                      }
-                  })
-                  setContentView(ScrollView(this).apply { addView(layout) })
-              }
-
-              private fun getIp(): String {
+              fun startShizuku(context: Context): Boolean {
                   return try {
-                      val interfaces = NetworkInterface.getNetworkInterfaces()
-                      for (network in interfaces) {
-                          if (!network.isUp || network.isLoopback) continue
-                          for (address in network.inetAddresses) {
-                              if (address is Inet4Address && !address.isLoopbackAddress) {
-                                  val ip = address.hostAddress ?: continue
-                                  if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) return ip
-                              }
-                          }
-                      }
-                      "未连接 Wi-Fi"
+                      val crypto = getCrypto(context)
+                      val socket = Socket()
+                      socket.connect(InetSocketAddress("localhost", 5555), 5000)
+                      socket.soTimeout = 10000
+                      val conn = AdbConnection.create(socket, crypto)
+                      conn.connect()
+                      val stream = conn.open("shell:sh $START_SH")
+                      try { stream.read() } catch (_: Exception) {}
+                      conn.close()
+                      socket.close()
+                      true
                   } catch (e: Exception) {
-                      "读取失败"
+                      e.printStackTrace()
+                      false
                   }
               }
 
-              private fun checkPort(ip: String): Boolean {
+              fun isPortOpen(): Boolean {
                   return try {
                       Socket().use {
-                          it.connect(InetSocketAddress(ip, 5555), 1500)
+                          it.connect(InetSocketAddress("127.0.0.1", 5555), 800)
                       }
                       true
                   } catch (e: Exception) {
                       false
                   }
               }
+          }
+          EOF
 
-              private fun checkDevice() {
-                  if (checking) return
-                  checking = true
-                  status.text = "正在检测..."
-                  executor.execute {
-                      val ip = getIp()
-                      val available = if (ip.contains(".")) checkPort(ip) else false
-                      val info = """
-                          手机型号：${Build.MODEL}
-                          Android版本：${Build.VERSION.RELEASE}
-                          API等级：${Build.VERSION.SDK_INT}
-                          系统版本：${Build.DISPLAY}
-                          IP地址：$ip
-                          TCP端口：5555
-                          TCP状态：${if (available) "开放" else "不可连接"}
-                          ADB认证：未验证
-                      """.trimIndent()
-                      runOnUiThread {
-                          if (!isFinishing && !isDestroyed) {
-                              status.text = if (available) "检测到端口开放" else "无线 ADB 不可连接"
-                              details.text = info
-                          }
-                          checking = false
-                      }
+          cat > app/src/main/java/com/example/wirelessdebug/BootReceiver.kt <<'EOF'
+          package com.example.wirelessdebug
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                      Thread {
+                          // adbd 因为 persist.adb.tcp.port 会在 5555 监听
+                          AdbHelper.startShizuku(context)
+                      }.start()
                   }
-              }
-
-              override fun onResume() {
-                  super.onResume()
-                  running = true
-                  handler.removeCallbacks(task)
-                  handler.post(task)
-              }
-
-              override fun onPause() {
-                  running = false
-                  handler.removeCallbacks(task)
-                  super.onPause()
-              }
-
-              override fun onDestroy() {
-                  handler.removeCallbacks(task)
-                  executor.shutdownNow()
-                  super.onDestroy()
               }
           }
           EOF
 
-      - name: Build APK
-        run: |
-          curl -L https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
-          unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.11.1/bin/gradle assembleDebug
+          cat > app/src/main/java/com/example/wirelessdebug/MainActivity.kt <<'EOF'
+          package com.example.wirelessdebug
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: WirelessADB-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          import android.app.Activity
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.*
+          import rikka.shizuku.Shizuku
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var status: TextView
+              private lateinit var log: TextView
+              private val REQ_SHIZUKU = 101
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 48, 48, 48)
+                      setBackgroundColor(Color.parseColor("#F5F5F5"))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "无线调试持久化助手"
+                      textSize = 22f
+                      setPadding(0, 0, 0, 16)
+                  })
+                  status = TextView(this).apply {
+                      text = "检查中..."
+                      textSize = 16f
+                      setPadding(0, 0, 0, 16)
+                  }
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "① 配置持久无线 ADB（需 Shizuku）"
+                      setOnClickListener { configurePersist() }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "② 立即启动 Shizuku（首次会弹允许框）"
+                      setOnClickListener { launchShizuku() }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "刷新状态"
+                      setOnClickListener { refresh() }
+                  })
+
+                  log = TextView(this).apply {
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#616161"))
+                      setPadding(0, 16, 0, 0)
+                  }
+                  root.addView(log)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+
+                  Shizuku.addRequestPermissionResultListener { _, grant ->
+                      if (grant == PackageManager.PERMISSION_GRANTED) {
+                          appendLog("Shizuku 权限已授予")
+                      }
+                  }
+                  refresh()
+              }
+
+              private fun appe
