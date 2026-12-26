@@ -35,7 +35,6 @@ jobs:
               }
           }
           dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
                   google()
                   mavenCentral()
@@ -63,6 +62,7 @@ jobs:
           android {
               namespace = "com.example.wirelessdebug"
               compileSdk = 34
+              buildToolsVersion = "34.0.0"
               defaultConfig {
                   applicationId = "com.example.wirelessdebug"
                   minSdk = 23
@@ -190,7 +190,6 @@ jobs:
               override fun onReceive(context: Context, intent: Intent) {
                   if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
                       Thread {
-                          // adbd 因为 persist.adb.tcp.port 会在 5555 监听
                           AdbHelper.startShizuku(context)
                       }.start()
                   }
@@ -266,4 +265,8 @@ jobs:
                   refresh()
               }
 
-              private fun appe
+              private fun appendLog(msg: String) {
+                  handler.post { log.append(msg + "\n") }
+              }
+
+     
